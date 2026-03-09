@@ -1,0 +1,50 @@
+# Core
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+python-dotenv>=1.0.1
+pydantic>=2.9.0
+pydantic-settings>=2.4.0
+python-multipart>=0.0.9
+
+# Qdrant
+qdrant-client>=1.11.0
+
+# Embeddings
+openai>=1.40.0
+sentence-transformers>=3.1.0
+
+# AI / Claude
+anthropic>=0.34.0
+
+# Auth
+python-jose[cryptography]>=3.3.0
+passlib[bcrypt]>=1.7.4
+sqlalchemy>=2.0.0
+psycopg2-binary>=2.9.0
+
+# Scheduling
+APScheduler>=3.10.4
+
+# Google (Sheets + Gmail)
+google-api-python-client>=2.149.0
+google-auth-httplib2>=0.2.0
+google-auth-oauthlib>=1.2.1
+
+# File parsing
+pypdf>=4.3.1
+PyPDF2>=3.0.1
+python-docx>=1.1.2
+openpyxl>=3.1.5
+markdown>=3.7
+tiktoken>=0.7.0
+
+# Discord
+discord.py>=2.4.0
+
+# Filesystem watcher
+watchdog>=4.0.0
+
+# HTTP + utils
+httpx>=0.27.2
+tenacity>=9.0.0
+structlog>=24.4.0
