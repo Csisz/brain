@@ -51,13 +51,15 @@ class QdrantStore:
         return self._client
 
     def ensure_collection(self):
-        """Create collection if it doesn't exist yet."""
+        """Create collection if it doesn't exist yet, and ensure all indexes exist."""
         client = self._get_client()
         col = settings.qdrant_collection
+        collection_existed = True
         try:
             client.get_collection(col)
             log.info("Qdrant collection exists", collection=col)
         except (UnexpectedResponse, Exception):
+            collection_existed = False
             log.info("Creating Qdrant collection", collection=col, dim=embedder.dim)
             client.create_collection(
                 collection_name=col,
@@ -66,13 +68,36 @@ class QdrantStore:
                     distance=models.Distance.COSINE,
                 ),
             )
-            # Create payload indexes for fast filtering
-            for field in ["source", "doc_id", "timestamp"]:
+
+        # Ensure keyword indexes (idempotent — Qdrant ignores duplicate index creation)
+        for field in ["source", "doc_id", "timestamp"]:
+            try:
                 client.create_payload_index(
                     collection_name=col,
                     field_name=field,
                     field_schema=models.PayloadSchemaType.KEYWORD,
                 )
+            except Exception:
+                pass
+
+        # Ensure full-text index on 'text' field (required for MatchText keyword search)
+        try:
+            client.create_payload_index(
+                collection_name=col,
+                field_name="text",
+                field_schema=models.TextIndexParams(
+                    type=models.TextIndexType.TEXT,
+                    tokenizer=models.TokenizerType.WORD,
+                    min_token_len=3,
+                    max_token_len=30,
+                    lowercase=True,
+                ),
+            )
+            log.info("Full-text index ensured on 'text' field", collection=col)
+        except Exception as e:
+            log.warning("Could not create full-text index on 'text'", error=str(e))
+
+        if not collection_existed:
             log.info("Collection created with indexes")
 
     def upsert_chunks(

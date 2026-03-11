@@ -48,6 +48,9 @@ class Settings(BaseSettings):
     # ── File System ───────────────────────────────────────────────────────────
     fs_watch_dirs: str = "./docs"
     fs_extensions: str = "pdf,docx,txt,md,xlsx,csv"
+    fs_relevance_filter: bool = True
+    fs_filter_invoices: bool = True
+    fs_filter_dry_run: bool = False
 
     # ── Scheduling ────────────────────────────────────────────────────────────
     schedule_sheets: str = "*/15 * * * *"

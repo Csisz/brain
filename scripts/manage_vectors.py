@@ -24,7 +24,10 @@ client = QdrantClient(url=QDRANT_URL, timeout=60)
 # ─── helpers ────────────────────────────────────────────────────
 
 def total_count(filt=None):
-    return client.count(collection_name=COLLECTION, count_filter=filt, exact=True).count
+    try:
+        return client.count(collection_name=COLLECTION, count_filter=filt, exact=True).count
+    except Exception:
+        return 0
 
 
 def get_breakdown():

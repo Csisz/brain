@@ -194,7 +194,7 @@ async def stats():
 
 class QueryRequest(BaseModel):
     question: str
-    top_k: Optional[int] = 6
+    top_k: Optional[int] = 25
 
 
 class QueryResponse(BaseModel):
@@ -459,6 +459,20 @@ async def update_config(body: ConfigUpdateRequest):
     except Exception as e:
         log.warning("Could not write .env", error=str(e))
     return {"status": "ok", "updated": list(body.updates.keys())}
+
+
+# ── Filesystem cache ──────────────────────────────────────────────────────────
+
+@app.delete("/connectors/filesystem/cache", tags=["Connectors"])
+def clear_filesystem_cache():
+    """Delete the mtime cache so all files are re-processed on next ingestion."""
+    import os
+    from connectors.filesystem import MTIME_CACHE_FILE
+    if os.path.exists(MTIME_CACHE_FILE):
+        os.remove(MTIME_CACHE_FILE)
+        log.info("Filesystem mtime cache cleared")
+        return {"status": "ok", "message": "Cache cleared — next ingestion will re-process all files"}
+    return {"status": "ok", "message": "Cache was already empty"}
 
 
 # ── Log stream ────────────────────────────────────────────────────────────────

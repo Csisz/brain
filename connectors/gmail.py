@@ -163,18 +163,46 @@ class GmailConnector(BaseConnector):
                 # Build thread text
                 subject = ""
                 sender = ""
+                first_to = ""
+                first_cc = ""
+                first_date = ""
                 thread_parts = []
+                all_participants: set = set()
+                all_senders = []
+                all_dates = []
 
                 for msg in messages:
                     headers = {h["name"]: h["value"] for h in msg["payload"].get("headers", [])}
                     subj = _decode_header_value(headers.get("Subject", ""))
                     frm = _decode_header_value(headers.get("From", ""))
+                    to_str = _decode_header_value(headers.get("To", ""))
+                    cc_str = _decode_header_value(headers.get("Cc", ""))
                     date_str = headers.get("Date", "")
 
                     if not subject:
                         subject = subj
                     if not sender:
                         sender = frm
+                    if not first_to:
+                        first_to = to_str
+                    if not first_cc:
+                        first_cc = cc_str
+                    if not first_date:
+                        first_date = date_str
+
+                    if frm:
+                        all_participants.add(frm)
+                        all_senders.append(frm)
+                    for addr in to_str.split(","):
+                        addr = addr.strip()
+                        if addr:
+                            all_participants.add(addr)
+                    for addr in cc_str.split(","):
+                        addr = addr.strip()
+                        if addr:
+                            all_participants.add(addr)
+                    if date_str:
+                        all_dates.append(date_str)
 
                     body = _extract_body(msg["payload"])
 
@@ -192,12 +220,20 @@ class GmailConnector(BaseConnector):
                             if att_text:
                                 att_texts.append(f"[Attachment: {part['filename']}]\n{att_text}")
 
-                    msg_text = f"From: {frm}\nDate: {date_str}\n\n{body}"
+                    msg_text = f"From: {frm}\nTo: {to_str}\nCc: {cc_str}\nDate: {date_str}\nSubject: {subj}\n\n{body}"
                     if att_texts:
                         msg_text += "\n\n" + "\n\n".join(att_texts)
                     thread_parts.append(msg_text)
 
-                full_text = f"Subject: {subject}\n\n" + "\n\n---\n\n".join(thread_parts)
+                participants_str = ", ".join(all_participants)
+                header_block = (
+                    f"Subject: {subject}\n"
+                    f"From: {sender}\n"
+                    f"To: {first_to}\n"
+                    f"Date: {first_date}\n"
+                    f"Participants: {participants_str}\n"
+                )
+                full_text = header_block + "\n" + "\n\n---\n\n".join(thread_parts)
                 doc_id = f"thread::{thread_id}"
 
                 chunks = chunk_text(full_text)
@@ -210,10 +246,22 @@ class GmailConnector(BaseConnector):
                     chunks=[c.text for c in chunks],
                     author=sender,
                     timestamp=datetime.now(timezone.utc).isoformat(),
-                    metadata={"thread_id": thread_id, "message_count": len(messages)},
+                    metadata={
+                        "thread_id": thread_id,
+                        "message_count": len(messages),
+                        "all_participants": list(all_participants),
+                        "all_senders": list(set(all_senders)),
+                        "date_range_start": all_dates[0] if all_dates else None,
+                        "date_range_end": all_dates[-1] if all_dates else None,
+                        "to": first_to,
+                        "cc": first_cc,
+                    },
                 )
                 total_chunks += upserted
                 total_docs += 1
+                log.info("chunk_progress", source=self.source_name,
+                         title=subject or "(no subject)", chunks=upserted,
+                         total_docs_done=total_docs, total_chunks_done=total_chunks)
 
             except Exception as e:
                 log.error("Thread ingestion failed", thread_id=thread_id, error=str(e))

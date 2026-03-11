@@ -3,6 +3,7 @@ query/engine.py
 RAG lekérdező motor — Qdrant keresés + Claude válasz.
 """
 import os
+import re
 from dataclasses import dataclass
 
 import anthropic
@@ -14,7 +15,7 @@ from config.settings import settings
 EMBEDDING_MODEL = settings.embedding_model
 COLLECTION      = settings.qdrant_collection
 CLAUDE_MODEL    = settings.claude_model
-TOP_K            = 6    # hány chunk-ot adjunk a Claude-nak kontextusként
+TOP_K            = 25   # hány chunk-ot adjunk a Claude-nak kontextusként
 PRIORITY_BOOST   = 0.25 # prioritás szintenként ennyi bónuszt kap a cosine score-hoz
 
 SYSTEM_PROMPT = """Te egy személyes AI asszisztens vagy, aki az informatikai tanácsadó 
@@ -36,24 +37,27 @@ class QueryResult:
     model: str
 
 
+_HOSTNAME_RE = re.compile(r'\b\w[\w-]*(?:\.\w[\w-]*){3,}\b')
+
+
+def _extract_hostnames(text: str) -> list[str]:
+    """Return any FQDN-like tokens found in the query (e.g. hunedmsproddb03.hun.ad.egisplc.com)."""
+    return _HOSTNAME_RE.findall(text)
+
+
 def query(question: str, top_k: int = TOP_K, allowed_collections: list[str] | None = None) -> QueryResult:
     """
     Kérdésre válaszol a tudásbázis alapján.
     allowed_collections: ha meg van adva, csak ezekből a source_tag-ekből keres.
     None esetén minden kollekció elérhető (n8n / bot hívások).
     """
-    from qdrant_client.models import Filter, FieldCondition, MatchAny
+    from qdrant_client.models import Filter, FieldCondition, MatchAny, MatchText
 
     oai    = OpenAI(api_key=settings.openai_api_key)
     qdrant = QdrantClient(url=settings.qdrant_url)
     claude = anthropic.Anthropic(api_key=settings.anthropic_api_key)
 
-    # 1. Kérdés vektorizálása
-    q_vec = oai.embeddings.create(
-        model=EMBEDDING_MODEL, input=question
-    ).data[0].embedding
-
-    # 2. Kollekció szűrő összerakása
+    # Build collection filter
     query_filter = None
     if allowed_collections is not None:
         if len(allowed_collections) == 0:
@@ -63,7 +67,6 @@ def query(question: str, top_k: int = TOP_K, allowed_collections: list[str] | No
                 chunks_used=0,
                 model=CLAUDE_MODEL,
             )
-        # Match on source_tag (second_brain pipeline) OR source (DataBridge pipeline)
         query_filter = Filter(
             should=[
                 FieldCondition(key="source_tag", match=MatchAny(any=allowed_collections)),
@@ -71,14 +74,70 @@ def query(question: str, top_k: int = TOP_K, allowed_collections: list[str] | No
             ]
         )
 
-    # 3. Keresés a vektoros adatbázisban (3x több találat a re-rankinghoz)
-    hits = qdrant.query_points(
-        collection_name=COLLECTION,
-        query=q_vec,
-        limit=top_k * 3,
-        with_payload=True,
-        query_filter=query_filter,
-    ).points
+    # Hostname keyword pre-filter: bypass vector search for exact FQDN lookups
+    hostnames = _extract_hostnames(question)
+    hits = []
+    if hostnames:
+        for hostname in hostnames:
+            text_filter = Filter(must=[FieldCondition(key="text", match=MatchText(text=hostname))])
+            if query_filter:
+                combined = Filter(must=[query_filter, text_filter])
+            else:
+                combined = text_filter
+            scroll_hits, _ = qdrant.scroll(
+                collection_name=COLLECTION,
+                scroll_filter=combined,
+                limit=top_k,
+                with_payload=True,
+                with_vectors=False,
+            )
+            hits.extend(scroll_hits)
+
+    # Fall back to vector search if keyword search found nothing
+    if not hits:
+        # 1. Kérdés vektorizálása
+        q_vec = oai.embeddings.create(
+            model=EMBEDDING_MODEL, input=question
+        ).data[0].embedding
+
+        # 2. Keresés a vektoros adatbázisban (3x több találat a re-rankinghoz)
+        hits = qdrant.query_points(
+            collection_name=COLLECTION,
+            query=q_vec,
+            limit=top_k * 3,
+            with_payload=True,
+            query_filter=query_filter,
+        ).points
+
+        # Priority-alapú re-ranking
+        def _boosted_score(hit) -> float:
+            p = hit.payload.get("priority", 1)
+            return hit.score * (1 + (p - 1) * PRIORITY_BOOST)
+
+        hits = sorted(hits, key=_boosted_score, reverse=True)[:top_k]
+
+        # Keyword fallback: if vector results poorly cover the query terms, supplement with text search
+        query_words = [w for w in question.lower().split() if len(w) > 5]
+        existing_ids = {h.id for h in hits}
+        hits_with_keyword = [h for h in hits if any(w in (h.payload.get("text") or "").lower() for w in query_words)]
+        keyword_hits = 0
+        if query_words and len(hits_with_keyword) < 3:
+            try:
+                scroll_hits, _ = qdrant.scroll(
+                    collection_name=COLLECTION,
+                    scroll_filter=Filter(must=[FieldCondition(key="text", match=MatchText(text=query_words[0]))]),
+                    limit=10,
+                    with_payload=True,
+                    with_vectors=False,
+                )
+                new_hits = [h for h in scroll_hits if h.id not in existing_ids]
+                keyword_hits = len(new_hits)
+                hits = hits + new_hits
+            except Exception:
+                pass
+
+        import structlog as _sl
+        _sl.get_logger().info("retrieval", vector_hits=len(hits) - keyword_hits, keyword_hits=keyword_hits)
 
     if not hits:
         return QueryResult(
@@ -87,13 +146,6 @@ def query(question: str, top_k: int = TOP_K, allowed_collections: list[str] | No
             chunks_used=0,
             model=CLAUDE_MODEL,
         )
-
-    # 3b. Priority-alapú re-ranking
-    def _boosted_score(hit) -> float:
-        p = hit.payload.get("priority", 1)
-        return hit.score * (1 + (p - 1) * PRIORITY_BOOST)
-
-    hits = sorted(hits, key=_boosted_score, reverse=True)[:top_k]
 
     # 4. Kontextus összerakása forrás-annotációkkal
     context_parts = []

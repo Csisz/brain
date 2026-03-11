@@ -16,7 +16,6 @@ from googleapiclient.discovery import build
 
 from config.settings import settings
 from connectors.base import BaseConnector, IngestionResult
-from core.chunker import chunk_text
 from core.qdrant_store import qdrant
 from core.runtime_config import effective
 
@@ -52,18 +51,29 @@ def _get_google_creds(scopes) -> Optional[Credentials]:
     return creds
 
 
-def _rows_to_text(sheet_title: str, headers: list, rows: list) -> str:
-    """Convert sheet rows into readable text chunks."""
-    lines = [f"Sheet: {sheet_title}", ""]
+def _rows_to_structured_text(sheet_title: str, headers: list, rows: list) -> str:
+    blocks = []
+    last_seen = {}
+
     for row in rows:
         parts = []
-        for i, val in enumerate(row):
+        for i, header in enumerate(headers):
+            val = row[i].strip() if i < len(row) and row[i] else ""
             if val:
-                header = headers[i] if i < len(headers) else f"Col{i+1}"
-                parts.append(f"{header}: {val}")
+                last_seen[i] = val
+            elif i in last_seen:
+                val = last_seen[i]
+            if val and header and header.strip():
+                parts.append(f"{header.strip()}: {val}")
         if parts:
-            lines.append(" | ".join(parts))
-    return "\n".join(lines)
+            blocks.append(f"[{sheet_title}] " + " | ".join(parts))
+
+    return "\n\n".join(blocks)
+
+
+def _chunk_rows(blocks: list) -> list:
+    """One chunk per row block — every row is independently searchable."""
+    return [block for block in blocks if block.strip()]
 
 
 class GoogleSheetsConnector(BaseConnector):
@@ -108,29 +118,40 @@ class GoogleSheetsConnector(BaseConnector):
                     headers = values[0]
                     rows = values[1:]
 
-                    text = _rows_to_text(sheet_title, headers, rows)
-                    chunks = chunk_text(text)
-                    chunk_texts = [c.text for c in chunks]
+                    blocks = _rows_to_structured_text(sheet_title, headers, rows).split("\n\n")
+                    log.info("blocks generated", sheet=sheet_title, blocks=len(blocks), rows=len(rows))
+                    chunk_texts = _chunk_rows(blocks)
+                    log.info("about to upsert", sheet=sheet_title, chunk_count=len(chunk_texts))
 
                     # Delete old version before re-inserting
                     qdrant.delete_by_doc_id(self.source_name, doc_id)
 
-                    upserted = qdrant.upsert_chunks(
-                        source=self.source_name,
-                        source_id=doc_id,
-                        doc_id=doc_id,
-                        title=f"{spreadsheet_title} / {sheet_title}",
-                        chunks=chunk_texts,
-                        url=f"https://docs.google.com/spreadsheets/d/{spreadsheet_id}",
-                        timestamp=datetime.now(timezone.utc).isoformat(),
-                        metadata={
-                            "spreadsheet_id": spreadsheet_id,
-                            "sheet_title": sheet_title,
-                            "row_count": len(rows),
-                        },
-                    )
+                    upserted = 0
+                    for idx, chunk in enumerate(chunk_texts):
+                        # Use first field value of first row in this chunk as title preview
+                        first_line = chunk.split("\n")[0]
+                        first_val = first_line.split("|")[0].strip() if "|" in first_line else first_line[:60]
+                        chunk_title = f"{spreadsheet_title} / {sheet_title} — {first_val}"
+                        upserted += qdrant.upsert_chunks(
+                            source=self.source_name,
+                            source_id=f"{doc_id}::{idx}",
+                            doc_id=doc_id,
+                            title=chunk_title,
+                            chunks=[chunk],
+                            url=f"https://docs.google.com/spreadsheets/d/{spreadsheet_id}",
+                            timestamp=datetime.now(timezone.utc).isoformat(),
+                            metadata={
+                                "spreadsheet_id": spreadsheet_id,
+                                "sheet_title": sheet_title,
+                                "row_count": len(rows),
+                                "chunk_index": idx,
+                            },
+                        )
                     total_chunks += upserted
                     total_docs += 1
+                    log.info("chunk_progress", source=self.source_name,
+                             title=sheet_title, chunks=upserted,
+                             total_docs_done=total_docs, total_chunks_done=total_chunks)
                     log.info("Sheet ingested", title=sheet_title, rows=len(rows), chunks=upserted)
 
             except Exception as e:

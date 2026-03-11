@@ -28,6 +28,143 @@ log = structlog.get_logger()
 # Persistent mtime cache to skip unchanged files
 MTIME_CACHE_FILE = ".databridge_fs_cache.json"
 
+INVOICE_FILENAME_PATTERNS = [
+    "invoice", "szamla", r"sz[aá]mla", "rechnung",
+    "opex", "capex", "capit", "tsfi", "erp",
+    r"\d{6,}",         # pure long-number filenames like 4704447.pdf
+    r"^bk-\d+",        # BK-2024-41 style
+    r"^c490_",         # C490_... style
+    r"^\d{2}-\d{6}",   # 40-272191... style
+    r"cc\d{4}",        # CC2024... style
+]
+
+INVOICE_CONTENT_SIGNALS = [
+    # Hungarian
+    "fizetendő összeg", "számlaszám", "számla szám",
+    "kiállítás dátuma", "teljesítés dátuma",
+    "bankszámlaszám", "áfa alapja", "áfa összege",
+    "nettó összeg", "bruttó összeg", "végösszeg",
+    # English
+    "invoice number", "invoice date", "amount due",
+    "payment due", "bill to", "remit to",
+    "subtotal", "tax invoice", "vat number",
+    # Universal
+    "iban", "swift", "bic",
+    r"\d+\s*(huf|eur|usd|ft)\b",
+]
+
+KEEPER_FILENAME_PATTERNS = [
+    # English
+    "install", "setup", "config", "admin", "guide",
+    "manual", "readme", "howto", "how-to",
+    "specification", "spec", "description",
+    "test_plan", "testplan", "test_case", "testcase",
+    "procedure", "runbook", "playbook",
+    "architecture", "design", "overview",
+    "release_note", "changelog", "migration",
+    # Hungarian
+    "telepítés", "telepites", "konfiguráció", "konfiguracio",
+    "leírás", "leiras", "útmutató", "utmutato",
+    "kézikönyv", "kezikonyv", "műszaki", "muszaki",
+    "rendszer", "specifikáció", "specifikacio",
+    "teszt", "tesztterv", "folyamat",
+    "dokumentáció", "dokumentacio",
+]
+
+KEEPER_CONTENT_SIGNALS = [
+    # English - document purpose indicators
+    "this document", "this guide", "this manual",
+    "this specification", "this procedure",
+    "purpose of this", "scope of this",
+    "table of contents", "introduction",
+    "prerequisites", "requirements",
+    "step 1", "step 2", "step 3",
+    "installation", "configuration",
+    "administrator", "admin guide",
+    "test case", "test scenario", "test description",
+    "expected result", "actual result",
+    "version history", "document history",
+    "chapter", "section",
+    # Hungarian - document purpose indicators
+    "ez a dokumentum", "jelen dokumentum",
+    "útmutató", "leírás célja", "dokumentum célja",
+    "tartalomjegyzék", "bevezetés", "bevezető",
+    "előfeltételek", "követelmények",
+    "telepítési lépések", "konfigurációs lépések",
+    "rendszergazda", "adminisztrátor",
+    "teszteset", "teszt leírás", "tesztterv",
+    "elvárt eredmény", "verzióhistória",
+    "fejezet", "szakasz",
+    # Technical signals (language-neutral)
+    "server", "database", "network", "firewall",
+    "ip address", "port", "hostname",
+    "username", "password", "credential",
+    "backup", "restore", "deployment",
+    "api", "endpoint", "authentication",
+]
+
+
+_NEVER_INVOICE_KEYWORDS = [
+    "install", "guide", "manual", "config", "admin",
+    "setup", "readme", "spec", "description", "leírás",
+    "útmutató", "kézikönyv", "telepítés", "rendszerfelmérés",
+    "felmérés", "dokumentáció", "architecture", "overview",
+]
+
+
+def _looks_like_invoice(path: Path, text: str) -> bool:
+    """Return True if the file appears to be an invoice that should be skipped."""
+    import re
+    stem = path.stem.lower()
+
+    # Safety: keeper filenames are never invoices regardless of content
+    if any(kw in stem for kw in _NEVER_INVOICE_KEYWORDS):
+        return False
+
+    for pattern in INVOICE_FILENAME_PATTERNS:
+        if re.search(pattern, stem):
+            return True
+    sample = text[:3000].lower()
+    hits = sum(1 for sig in INVOICE_CONTENT_SIGNALS if re.search(sig, sample))
+    return hits >= 3
+
+
+def _looks_like_keeper(path: Path, text: str) -> bool:
+    """Return True if file is definitely a document we want to keep."""
+    stem = path.stem.lower()
+    for pattern in KEEPER_FILENAME_PATTERNS:
+        if pattern in stem:
+            log.info("fs_activity", action="accepted_filename", filename=path.name, path=str(path))
+            return True
+    sample = text[:5000].lower()
+    hits = sum(1 for sig in KEEPER_CONTENT_SIGNALS if sig in sample)
+    if hits >= 4:
+        log.info("fs_activity", action="accepted_content", filename=path.name, signals=hits, path=str(path))
+        return True
+    return False
+
+
+def _is_relevant_document(path: Path, text: str) -> bool:
+    # Step 1: Invoice check — definite reject
+    if settings.fs_filter_invoices and _looks_like_invoice(path, text):
+        log.info("fs_activity", action="rejected_invoice", filename=path.name, path=str(path))
+        return False
+
+    # Step 2: Keeper check — definite accept
+    if settings.fs_relevance_filter and _looks_like_keeper(path, text):
+        return True
+
+    # Step 3: Ambiguous — reject by default to keep knowledge base clean
+    if settings.fs_relevance_filter:
+        if settings.fs_filter_dry_run:
+            log.info("fs_activity", action="dryrun_ambiguous", filename=path.name, path=str(path))
+            return True
+        log.info("fs_activity", action="rejected_ambiguous", filename=path.name, path=str(path))
+        return False
+
+    # Filter disabled — accept everything
+    return True
+
 
 def _load_mtime_cache() -> Dict[str, float]:
     if os.path.exists(MTIME_CACHE_FILE):
@@ -136,11 +273,17 @@ class FilesystemConnector(BaseConnector):
 
                 if mtime_cache.get(file_key) == mtime:
                     skipped += 1
+                    log.info("fs_activity", action="skipped_unchanged", filename=path.name)
                     continue
 
                 text = extract_text(path)
                 if not text or not text.strip():
                     log.info("No text extracted, skipping", path=file_key)
+                    mtime_cache[file_key] = mtime
+                    continue
+
+                if settings.fs_relevance_filter and not _is_relevant_document(path, text):
+                    log.info("Skipping irrelevant document", path=path.name)
                     mtime_cache[file_key] = mtime
                     continue
 
@@ -165,7 +308,10 @@ class FilesystemConnector(BaseConnector):
                 mtime_cache[file_key] = mtime
                 total_chunks += upserted
                 total_docs += 1
-                log.info("File ingested", path=path.name, chunks=upserted)
+                log.info("chunk_progress", source=self.source_name,
+                         title=path.name, chunks=upserted,
+                         total_docs_done=total_docs, total_chunks_done=total_chunks)
+                log.info("fs_activity", action="ingested", filename=path.name, chunks=upserted, path=str(path))
 
         _save_mtime_cache(mtime_cache)
         log.info("Filesystem scan complete", processed=total_docs, skipped=skipped, errors=errors)

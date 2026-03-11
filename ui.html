@@ -846,37 +846,62 @@
   .info-val { font-family: 'IBM Plex Mono', monospace; font-size: 12px; color: var(--text); font-weight: 500; }
 
   /* Activity Log */
-  .log-wrap { background: var(--navy); border-radius: 8px; overflow: hidden; font-family: 'IBM Plex Mono', monospace; font-size: 12px; }
-
-  .log-head {
-    padding: 10px 16px; background: rgba(255,255,255,0.05);
-    border-bottom: 1px solid rgba(255,255,255,0.08);
-    color: rgba(255,255,255,0.5); font-size: 11px;
-    display: flex; align-items: center; justify-content: space-between;
-  }
-
   .log-body {
-    padding: 14px 16px; min-height: 120px; max-height: 280px;
+    background: #ffffff;
+    padding: 0; min-height: 120px; max-height: 320px;
     overflow-y: auto; scrollbar-width: thin;
-    scrollbar-color: rgba(255,255,255,0.1) transparent;
-    display: flex; flex-direction: column; gap: 4px;
+    scrollbar-color: #cbd5e1 transparent;
+    font-family: 'IBM Plex Mono', 'Fira Mono', monospace; font-size: 11.5px;
   }
 
-  .log-line { color: rgba(255,255,255,0.65); line-height: 1.6; animation: logIn 0.2s ease; }
+  .log-entry {
+    display: flex; align-items: baseline; gap: 6px;
+    padding: 3px 14px;
+    border-bottom: 1px solid #f1f5f9;
+    animation: logIn 0.15s ease;
+    white-space: nowrap; overflow: hidden;
+  }
 
   @keyframes logIn { from { opacity: 0; } to { opacity: 1; } }
 
-  .log-ts   { color: rgba(100,180,255,0.6); margin-right: 8px; }
-  .log-src  { color: rgba(14,148,136,0.9); margin-right: 8px; }
-  .log-ok   { color: #86efac; }
-  .log-err  { color: #fca5a5; }
-  .log-info { color: rgba(255,255,255,0.65); }
+  .log-time { color: #94a3b8; font-size: 10px; min-width: 52px; flex-shrink: 0; }
 
-  .log-empty { color: rgba(255,255,255,0.2); font-size: 12px; text-align: center; padding: 24px 0; }
+  .log-source {
+    color: #475569; font-size: 10px; font-weight: 600;
+    background: #e2e8f0; border-radius: 3px; padding: 0 5px;
+    flex-shrink: 0;
+  }
+
+  .log-msg { color: #1e293b; font-size: 11px; flex: 1; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Action-specific message colors */
+  .log-entry.ingested .log-msg  { color: #15803d; font-weight: 500; }
+  .log-entry.accepted .log-msg  { color: #1d4ed8; }
+  .log-entry.rejected .log-msg  { color: #c2410c; }
+  .log-entry.ambiguous .log-msg { color: #b45309; }
+  .log-entry.skipped  .log-msg  { color: #64748b; }
+  .log-entry.dryrun   .log-msg  { color: #7c3aed; }
+  .log-entry.ok       .log-msg  { color: #15803d; }
+  .log-entry.err      .log-msg  { color: #dc2626; }
+  .log-entry.info     .log-msg  { color: #1e40af; }
+  .log-entry.warn     .log-msg  { color: #d97706; }
+  .log-entry.progress .log-source { background: #fef9c3; color: #854d0e; }
+
+  .log-empty { color: #94a3b8; font-size: 12px; text-align: center; padding: 28px 0; font-family: inherit; }
+
+  /* Log filter buttons */
+  .log-filter-btn {
+    font-size: 10px; padding: 2px 8px; border-radius: 4px;
+    border: 1px solid #e2e8f0; background: transparent;
+    color: #64748b; cursor: pointer; transition: all 0.15s;
+  }
+  .log-filter-btn:hover { background: #f1f5f9; color: #334155; }
+  .log-filter-btn.active { background: #e2e8f0; color: #1e293b; border-color: #cbd5e1; font-weight: 600; }
 
   /* Progress bar */
   .progress-bar-wrap { height: 3px; background: var(--border); border-radius: 2px; overflow: hidden; margin-top: 6px; }
   .progress-bar-fill { height: 100%; background: linear-gradient(90deg, var(--blue), var(--teal)); border-radius: 2px; transition: width 0.5s ease; }
+  .card-progress-line { font-size: 11px; color: rgba(250,200,80,0.85); padding: 4px 16px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
   /* ─── USERS TAB ────────────────────────────────────────── */
   .btn-primary {
@@ -1308,6 +1333,13 @@
               Activity Log
               <button class="btn-sm" onclick="clearLog()" style="padding:2px 8px;font-size:10px">Clear</button>
             </div>
+            <div style="display:flex;gap:4px;padding:6px 10px 4px;flex-wrap:wrap;border-bottom:1px solid #e2e8f0">
+              <button class="log-filter-btn active" data-filter="all"      onclick="setLogFilter('all')">All</button>
+              <button class="log-filter-btn"        data-filter="ingested" onclick="setLogFilter('ingested')">✅ Ingested</button>
+              <button class="log-filter-btn"        data-filter="accepted" onclick="setLogFilter('accepted')">📄 Accepted</button>
+              <button class="log-filter-btn"        data-filter="rejected" onclick="setLogFilter('rejected')">🚫 Rejected</button>
+              <button class="log-filter-btn"        data-filter="skipped"  onclick="setLogFilter('skipped')">⏭️ Skipped</button>
+            </div>
             <div class="log-body" id="log-body">
               <div class="log-empty">No activity yet — trigger ingestion to see logs</div>
             </div>
@@ -1564,6 +1596,8 @@ function initApp() {
   refreshIngestion();
   loadQuality();
   checkApiStatus();
+  startLogPolling();  // always stream logs after login
+  console.log("Log polling started, cursor:", _logCursor);
 }
 
 function doLogout() {
@@ -1928,6 +1962,7 @@ function renderConnectors(data) {
         <div class="stat-cell"><div class="stat-val">${chunks}</div><div class="stat-lbl">Chunks</div></div>
         <div class="stat-cell"><div class="stat-val" style="color:${errors > 0 ? 'var(--error)' : 'inherit'}">${errors}</div><div class="stat-lbl">Errors</div></div>
       </div>
+      <div id="card-progress-${def.id}" class="card-progress-line" style="display:none"></div>
       <div class="connector-foot">
         <div class="connector-schedule" id="sched-display-${def.id}">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
@@ -1948,6 +1983,7 @@ function renderConnectors(data) {
               ? '<span class="spinner" style="width:10px;height:10px;border-width:1.5px"></span> Running…'
               : '<svg width="10" height="10" viewBox="0 0 24 24" fill="white"><polygon points="5 3 19 12 5 21 5 3"/></svg> Ingest Now'}
           </button>
+          ${def.id === 'filesystem' ? `<button class="btn-sm" onclick="clearFsCache()" title="Clear mtime cache so all files are re-processed" style="margin-left:6px;padding:4px 10px;font-size:10px;background:transparent;border:1px solid var(--border);color:var(--text2);border-radius:5px;cursor:pointer" onmouseover="this.style.background='#f1f5f9'" onmouseout="this.style.background='transparent'">🗑 Clear Cache</button>` : ''}
         </div>
       </div>
       ${def.settingsFields?.length ? `
@@ -2099,6 +2135,16 @@ async function ingestAll() {
   }
 }
 
+async function clearFsCache() {
+  try {
+    await apiFetch('/connectors/filesystem/cache', { method: 'DELETE' });
+    toast('Filesystem cache cleared — next ingestion will re-process all files', 'ok');
+    addLog('ok', 'filesystem', '🗑 mtime cache cleared — all files will be re-scanned on next run');
+  } catch (e) {
+    toast('Failed to clear cache: ' + e.message, 'err');
+  }
+}
+
 async function ingestSource(source) {
   runningSet.add(source);
   const c = (statusData.connectors || {})[source] || {};
@@ -2138,6 +2184,9 @@ async function pollStatus() {
     const newTs = c.last_run;
     if (newTs && newTs !== lastRunSnapshot[id]) {
       runningSet.delete(id);
+      delete _ingestProgress[id];
+      const progEl = document.getElementById(`card-progress-${id}`);
+      if (progEl) progEl.style.display = 'none';
       const r = c.last_result;
       addLog(r?.success ? 'ok' : 'err', id,
         r?.success
@@ -2147,41 +2196,103 @@ async function pollStatus() {
   });
   if (anyStillRunning) {
     pollTimer = setTimeout(pollStatus, 5000);
-  } else {
-    stopLogPolling(3000);
   }
+  // Do NOT stop log polling when ingestion finishes — it runs always-on after login
 }
 
 // ─── SERVER LOG POLLING ──────────────────────────────────────────
-const _LOG_HIDE = new Set(['timestamp', 'event']);
+const _LOG_HIDE = new Set(['timestamp', '_t', '_level']);
+
+// Per-source progress state for connector card counters
+const _ingestProgress = {};
+
+// fs_activity action → { icon, cssClass, filterCategory }
+const _FS_ACTION = {
+  ingested:          { icon: '✅', cls: 'log-ingested',  cat: 'ingested' },
+  accepted_filename: { icon: '📄', cls: 'log-accepted',  cat: 'accepted' },
+  accepted_content:  { icon: '📄', cls: 'log-accepted',  cat: 'accepted' },
+  rejected_invoice:  { icon: '🚫', cls: 'log-rejected',  cat: 'rejected' },
+  rejected_ambiguous:{ icon: '⚠️', cls: 'log-ambiguous', cat: 'rejected' },
+  skipped_unchanged: { icon: '⏭️', cls: 'log-skipped',   cat: 'skipped'  },
+  dryrun_ambiguous:  { icon: '🔍', cls: 'log-dryrun',    cat: 'skipped'  },
+};
 
 function _fmtServerLog(r) {
   const level  = r._level || 'info';
-  const type   = level === 'error' ? 'err' : 'info';
-  const source = r.source || 'server';
   const event  = r.event || '';
+  const source = r.source || 'server';
+
+  // chunk_progress events: render as a rich progress line and update card counter
+  if (event === 'chunk_progress') {
+    const title  = r.title || '';
+    const chunks = r.chunks ?? 0;
+    const docs   = r.total_docs_done ?? 0;
+    const total  = r.total_chunks_done ?? 0;
+    _ingestProgress[source] = { title, chunks, docs, total };
+    _updateCardProgress(source);
+    const msg = `${esc(title)} → ${chunks} chunks  |  ${docs} docs · ${total} total chunks`;
+    return { type: 'ok', source, msg, progress: true, cat: 'ingested' };
+  }
+
+  // fs_activity events: structured file filter/ingest decisions
+  if (event === 'fs_activity') {
+    const action = r.action || '';
+    const meta   = _FS_ACTION[action] || { icon: '•', cat: 'other' };
+    const filename = r.filename || '';
+    let detail = '';
+    if (action === 'ingested')          detail = `→ ${r.chunks ?? 0} chunks`;
+    if (action === 'accepted_content')  detail = `(${r.signals ?? 0} signals)`;
+    if (action === 'accepted_filename') detail = `(filename match)`;
+    const msg = `${meta.icon} ${esc(filename)}  ${detail}`;
+    return { type: 'fs', source: 'filesystem', msg, cat: meta.cat };
+  }
+
+  // Fallback: show any other log event — never silently drop
+  const type   = level === 'error' ? 'err' : level === 'warning' ? 'warn' : 'info';
   const extras = Object.entries(r)
     .filter(([k]) => !_LOG_HIDE.has(k) && !k.startsWith('_') && k !== 'source')
-    .map(([k, v]) => `${k}=${v}`).join('  ');
-  return { type, source, msg: extras ? `${event}  ${extras}` : event };
+    .map(([k, v]) => `${k}=${JSON.stringify(v)}`).join('  ');
+  const msg = extras ? `${event}  ${extras}` : (event || '(empty)');
+  return { type, source, msg, cat: type };
+}
+
+function _updateCardProgress(source) {
+  const el = document.getElementById(`card-progress-${source}`);
+  if (!el) return;
+  const p = _ingestProgress[source];
+  if (!p) { el.style.display = 'none'; return; }
+  el.style.display = 'block';
+  el.textContent = `Processing: ${esc(p.title)} — ${p.docs} docs · ${p.total} chunks`;
 }
 
 async function _pollServerLogs() {
   try {
     const data = await apiFetch(`/logs?since=${_logCursor}`);
+    console.debug(`[logpoll] cursor=${_logCursor.toFixed(3)} got=${data.logs?.length ?? 0}`);
     if (data.logs?.length) {
       for (const r of data.logs) {
-        const { type, source, msg } = _fmtServerLog(r);
-        addLog(type, source, msg);
+        const { type, source, msg, progress, cls, cat } = _fmtServerLog(r);
+        addLog(type, source, msg, progress, cls, cat);
       }
     }
     _logCursor = data.cursor ?? _logCursor;
-  } catch (_) {}
+  } catch (e) {
+    console.warn('[logpoll] error:', e);
+  }
 }
 
 function startLogPolling() {
   stopLogPolling();
-  apiFetch('/logs').then(d => { _logCursor = d.cursor ?? Date.now() / 1000; }).catch(() => {});
+  // Load recent history (up to 150 entries) then start live polling from that cursor
+  apiFetch('/logs').then(d => {
+    if (d.logs?.length) {
+      for (const r of d.logs) {
+        const { type, source, msg, progress, cls, cat } = _fmtServerLog(r);
+        addLog(type, source, msg, progress, cls, cat);
+      }
+    }
+    _logCursor = d.cursor ?? Date.now() / 1000;
+  }).catch(() => { _logCursor = Date.now() / 1000; });
   _logPollTimer = setInterval(_pollServerLogs, 800);
 }
 
@@ -2194,24 +2305,37 @@ function stopLogPolling(delayMs = 0) {
 }
 
 // ─── LOG ─────────────────────────────────────────────────────────
-function addLog(type, source, msg) {
-  logLines.push({ type, source, msg, ts: new Date().toLocaleTimeString() });
-  if (logLines.length > 100) logLines = logLines.slice(-100);
+let _logFilter = 'all';
+
+function setLogFilter(f) {
+  _logFilter = f;
+  document.querySelectorAll('.log-filter-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.filter === f);
+  });
+  renderLog();
+}
+
+function addLog(type, source, msg, progress, cls, cat) {
+  logLines.push({ type, source, msg, progress, cls, cat: cat || (progress ? 'ingested' : 'other'), ts: new Date().toLocaleTimeString() });
+  if (logLines.length > 500) logLines = logLines.slice(-500);
   renderLog();
 }
 
 function renderLog() {
   const body = document.getElementById('log-body');
-  if (!logLines.length) {
-    body.innerHTML = '<div class="log-empty">No activity yet — trigger ingestion to see logs</div>';
+  let lines = logLines;
+  if (_logFilter !== 'all') {
+    lines = lines.filter(l => l.cat === _logFilter);
+  }
+  if (!lines.length) {
+    body.innerHTML = '<div class="log-empty">' + (_logFilter === 'all' ? 'No activity yet — trigger ingestion to see logs' : `No "${_logFilter}" entries yet`) + '</div>';
     return;
   }
-  body.innerHTML = logLines.slice(-30).map(l => `
-    <div class="log-line">
-      <span class="log-ts">${l.ts}</span>
-      <span class="log-src">[${esc(l.source)}]</span>
-      <span class="log-${l.type}">${esc(l.msg)}</span>
-    </div>`).join('');
+  // Derive entry class from cat or type for color coding
+  body.innerHTML = lines.slice(-100).map(l => {
+    const entryCls = l.cat && l.cat !== 'other' ? l.cat : (l.progress ? 'progress' : l.type);
+    return `<div class="log-entry ${esc(entryCls)}"><span class="log-time">${l.ts}</span><span class="log-source">[${esc(l.source)}]</span><span class="log-msg">${l.msg}</span></div>`;
+  }).join('');
   body.scrollTop = body.scrollHeight;
 }
 
