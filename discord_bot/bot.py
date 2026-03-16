@@ -72,8 +72,10 @@ async def ask_cmd(ctx, *, question: str):
 
     async with ctx.typing():
         try:
+            import asyncio
             from query.engine import query as _query
-            result = _query(question)
+            loop = asyncio.get_event_loop()
+            result = await loop.run_in_executor(None, _query, question)
             embed = discord.Embed(
                 title=f"❓ {question[:100]}",
                 description=result.answer[:4000],
@@ -97,8 +99,10 @@ async def stats_cmd(ctx):
         return
     async with ctx.typing():
         try:
+            import asyncio
             from query.engine import get_collection_stats
-            s = get_collection_stats()
+            loop = asyncio.get_event_loop()
+            s = await loop.run_in_executor(None, get_collection_stats)
             embed = discord.Embed(title="📊 Tudásbázis statisztika", color=discord.Color.blue())
             embed.add_field(name="Kollekció", value=s["collection"], inline=True)
             embed.add_field(name="Vektorok",  value=str(s["total_vectors"]), inline=True)

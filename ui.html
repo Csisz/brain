@@ -295,6 +295,20 @@
   .api-dot.ok { background: var(--success); box-shadow: 0 0 0 2px rgba(14,148,136,0.25); }
   .api-dot.err { background: var(--error); }
 
+  .ollama-indicator {
+    display: flex; align-items: center; gap: 5px;
+    padding: 3px 8px; border-radius: 5px;
+    background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.1);
+    font-size: 11px; color: rgba(255,255,255,0.6);
+    cursor: default;
+  }
+  .ollama-dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: var(--text3); transition: background 0.3s; flex-shrink: 0;
+  }
+  .ollama-dot.ok  { background: #4ade80; box-shadow: 0 0 0 2px rgba(74,222,128,0.25); }
+  .ollama-dot.err { background: var(--error); }
+
   .btn-logout {
     padding: 5px 12px; border: 1px solid rgba(255,255,255,0.15);
     border-radius: 5px; background: none;
@@ -1197,6 +1211,10 @@
       <button class="topbar-tab admin-only" data-tab="users" onclick="switchTab('users',this)" style="display:none">Users</button>
     </div>
     <div class="topbar-right">
+      <div id="ollama-indicator" class="ollama-indicator" style="display:none" title="Ollama local LLM">
+        <div class="ollama-dot" id="ollama-dot"></div>
+        <span id="ollama-label">Ollama</span>
+      </div>
       <div class="api-status" id="api-status-indicator" style="display:none">
         <div class="api-dot" id="api-dot"></div>
         <span id="api-url-label" style="font-size:11px"></span>
@@ -1597,6 +1615,7 @@ function initApp() {
   loadQuality();
   checkApiStatus();
   startLogPolling();  // always stream logs after login
+  startOllamaPolling();
   console.log("Log polling started, cursor:", _logCursor);
 }
 
@@ -1639,6 +1658,37 @@ function setApiDot(ok) {
   const dot = document.getElementById('api-dot');
   dot.classList.toggle('ok', ok);
   dot.classList.toggle('err', !ok);
+}
+
+let _ollamaCheckTimer = null;
+
+async function checkOllamaStatus() {
+  try {
+    const cfg = await apiFetch('/config');
+    const needsOllama = cfg.llm_provider === 'ollama' || cfg.embedding_provider === 'ollama';
+    const el = document.getElementById('ollama-indicator');
+    if (!needsOllama) { el.style.display = 'none'; return; }
+    el.style.display = 'flex';
+
+    const data = await apiFetch('/ollama/status');
+    const dot  = document.getElementById('ollama-dot');
+    const lbl  = document.getElementById('ollama-label');
+    dot.classList.toggle('ok',  data.reachable);
+    dot.classList.toggle('err', !data.reachable);
+    if (data.reachable) {
+      const active = [cfg.ollama_llm_model, cfg.ollama_embedding_model].filter(Boolean);
+      lbl.textContent = 'Ollama · ' + (active[0] || '');
+      el.title = 'Models loaded: ' + (data.models?.join(', ') || 'none');
+    } else {
+      lbl.textContent = 'Ollama · offline';
+      el.title = 'Not reachable: ' + data.error;
+    }
+  } catch (_) {}
+}
+
+function startOllamaPolling() {
+  checkOllamaStatus();
+  _ollamaCheckTimer = setInterval(checkOllamaStatus, 30000);
 }
 
 // ─── TABS ───────────────────────────────────────────────────────

@@ -1,24 +1,36 @@
 """
 query/engine.py
-RAG lekérdező motor — Qdrant keresés + Claude válasz.
+RAG lekérdező motor — Qdrant keresés + LLM válasz (Anthropic vagy Ollama).
 """
-import os
 import re
 from dataclasses import dataclass
 
-import anthropic
-from openai import OpenAI
 from qdrant_client import QdrantClient
 
 from config.settings import settings
 
-EMBEDDING_MODEL = settings.embedding_model
-COLLECTION      = settings.qdrant_collection
-CLAUDE_MODEL    = settings.claude_model
-TOP_K            = 25   # hány chunk-ot adjunk a Claude-nak kontextusként
-PRIORITY_BOOST   = 0.25 # prioritás szintenként ennyi bónuszt kap a cosine score-hoz
+COLLECTION     = settings.qdrant_collection
+TOP_K          = 25    # hány chunk-ot adjunk az LLM-nek kontextusként (Anthropic)
+TOP_K_OLLAMA   = 6     # kisebb kontextus helyi modellhez (overridable: OLLAMA_TOP_K)
+PRIORITY_BOOST = 0.25  # per-chunk priority boost (payload "priority" field)
 
-SYSTEM_PROMPT = """Te egy személyes AI asszisztens vagy, aki az informatikai tanácsadó 
+# Source-type boost — additive score bump per source connector
+# Values are read from settings so they can be tuned in .env
+def _source_boost(source: str) -> float:
+    return {
+        "google_sheets": settings.source_priority_sheets,
+        "gmail":         settings.source_priority_gmail,
+        "filesystem":    settings.source_priority_filesystem,
+        "discord":       settings.source_priority_discord,
+    }.get(source, 0.0)
+
+# Active model label for display/logging
+def _active_model() -> str:
+    if settings.llm_provider == "ollama":
+        return settings.ollama_llm_model
+    return settings.claude_model
+
+SYSTEM_PROMPT = """Te egy személyes AI asszisztens vagy, aki az informatikai tanácsadó
 saját dokumentumain, e-mailjein és munkafájljain alapuló tudásbázisból válaszol.
 
 Szabályok:
@@ -26,7 +38,15 @@ Szabályok:
 - Ha a kontextus nem tartalmaz elég információt, mondd meg egyértelműen.
 - Mindig jelöld meg, melyik forrásból (e-mail tárgy, fájlnév) származik az info.
 - Válaszolj magyarán, tömören és pontosan.
-- Ha több releváns forrás van, összegezd őket."""
+- Ha több releváns forrás van, összegezd őket.
+
+Forrás prioritás (megbízhatóság sorrendben):
+1. google_sheets — elsődleges, hiteles rendszerleírás; ha más forrással ellentmond, ez az irányadó.
+2. gmail — kommunikációs kontextus, kiegészítő információ.
+3. filesystem — támogató dokumentumok.
+4. discord — informális csatorna, legalacsonyabb megbízhatóság.
+
+Ha ugyanarról a témáról több forrás is tartalmaz adatot, a google_sheets adatait tekintsd mérvadónak."""
 
 
 @dataclass
@@ -40,12 +60,62 @@ class QueryResult:
 _HOSTNAME_RE = re.compile(r'\b\w[\w-]*(?:\.\w[\w-]*){3,}\b')
 
 
+def _embed_query(question: str) -> list[float]:
+    """Embed the query using the configured provider."""
+    if settings.embedding_provider == "ollama":
+        import requests
+        r = requests.post(
+            f"{settings.ollama_base_url}/api/embeddings",
+            json={"model": settings.ollama_embedding_model, "prompt": question, "keep_alive": -1},
+            timeout=120,
+        )
+        r.raise_for_status()
+        return r.json()["embedding"]
+    else:
+        from openai import OpenAI
+        oai = OpenAI(api_key=settings.openai_api_key)
+        return oai.embeddings.create(
+            model=settings.embedding_model, input=question
+        ).data[0].embedding
+
+
+def _ask_llm(system: str, user: str) -> str:
+    """Send a prompt to the configured LLM and return the text response."""
+    if settings.llm_provider == "ollama":
+        import requests
+        r = requests.post(
+            f"{settings.ollama_base_url}/api/chat",
+            json={
+                "model": settings.ollama_llm_model,
+                "stream": False,
+                "keep_alive": -1,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user",   "content": user},
+                ],
+            },
+            timeout=300,
+        )
+        r.raise_for_status()
+        return r.json()["message"]["content"]
+    else:
+        import anthropic as _anthropic
+        client = _anthropic.Anthropic(api_key=settings.anthropic_api_key)
+        msg = client.messages.create(
+            model=settings.claude_model,
+            max_tokens=1500,
+            system=system,
+            messages=[{"role": "user", "content": user}],
+        )
+        return msg.content[0].text
+
+
 def _extract_hostnames(text: str) -> list[str]:
     """Return any FQDN-like tokens found in the query (e.g. hunedmsproddb03.hun.ad.egisplc.com)."""
     return _HOSTNAME_RE.findall(text)
 
 
-def query(question: str, top_k: int = TOP_K, allowed_collections: list[str] | None = None) -> QueryResult:
+def query(question: str, top_k: int | None = None, allowed_collections: list[str] | None = None) -> QueryResult:
     """
     Kérdésre válaszol a tudásbázis alapján.
     allowed_collections: ha meg van adva, csak ezekből a source_tag-ekből keres.
@@ -53,9 +123,13 @@ def query(question: str, top_k: int = TOP_K, allowed_collections: list[str] | No
     """
     from qdrant_client.models import Filter, FieldCondition, MatchAny, MatchText
 
-    oai    = OpenAI(api_key=settings.openai_api_key)
+    if top_k is None:
+        if settings.llm_provider == "ollama":
+            top_k = int(getattr(settings, "ollama_top_k", TOP_K_OLLAMA))
+        else:
+            top_k = TOP_K
+
     qdrant = QdrantClient(url=settings.qdrant_url)
-    claude = anthropic.Anthropic(api_key=settings.anthropic_api_key)
 
     # Build collection filter
     query_filter = None
@@ -65,7 +139,7 @@ def query(question: str, top_k: int = TOP_K, allowed_collections: list[str] | No
                 answer="Nincs hozzáférése egyetlen kollekcióhoz sem.",
                 sources=[],
                 chunks_used=0,
-                model=CLAUDE_MODEL,
+                model=_active_model(),
             )
         query_filter = Filter(
             should=[
@@ -96,9 +170,7 @@ def query(question: str, top_k: int = TOP_K, allowed_collections: list[str] | No
     # Fall back to vector search if keyword search found nothing
     if not hits:
         # 1. Kérdés vektorizálása
-        q_vec = oai.embeddings.create(
-            model=EMBEDDING_MODEL, input=question
-        ).data[0].embedding
+        q_vec = _embed_query(question)
 
         # 2. Keresés a vektoros adatbázisban (3x több találat a re-rankinghoz)
         hits = qdrant.query_points(
@@ -109,10 +181,11 @@ def query(question: str, top_k: int = TOP_K, allowed_collections: list[str] | No
             query_filter=query_filter,
         ).points
 
-        # Priority-alapú re-ranking
+        # Priority-alapú re-ranking: cosine + per-chunk priority + source-type boost
         def _boosted_score(hit) -> float:
-            p = hit.payload.get("priority", 1)
-            return hit.score * (1 + (p - 1) * PRIORITY_BOOST)
+            p      = hit.payload.get("priority", 1)
+            source = hit.payload.get("source", "")
+            return hit.score * (1 + (p - 1) * PRIORITY_BOOST) + _source_boost(source)
 
         hits = sorted(hits, key=_boosted_score, reverse=True)[:top_k]
 
@@ -144,7 +217,7 @@ def query(question: str, top_k: int = TOP_K, allowed_collections: list[str] | No
             answer="A tudásbázis még üres, vagy nem találtam releváns dokumentumot.",
             sources=[],
             chunks_used=0,
-            model=CLAUDE_MODEL,
+            model=_active_model(),
         )
 
     # 4. Kontextus összerakása forrás-annotációkkal
@@ -161,23 +234,17 @@ def query(question: str, top_k: int = TOP_K, allowed_collections: list[str] | No
 
     context = "\n\n---\n\n".join(context_parts)
 
-    # 4. Claude API hívás
-    response = claude.messages.create(
-        model=CLAUDE_MODEL,
-        max_tokens=1500,
+    # 4. LLM hívás
+    answer = _ask_llm(
         system=SYSTEM_PROMPT,
-        messages=[{
-            "role": "user",
-            "content": f"Kontextus (releváns dokumentumrészletek):\n\n{context}\n\n"
-                       f"Kérdés: {question}",
-        }],
+        user=f"Kontextus (releváns dokumentumrészletek):\n\n{context}\n\nKérdés: {question}",
     )
 
     return QueryResult(
-        answer=response.content[0].text,
+        answer=answer,
         sources=sources,
         chunks_used=len(hits),
-        model=CLAUDE_MODEL,
+        model=_active_model(),
     )
 
 

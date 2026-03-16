@@ -159,6 +159,16 @@ async def startup():
     from connectors.filesystem import watch_filesystem
     asyncio.create_task(watch_filesystem())
 
+    # Ollama connectivity check
+    if settings.llm_provider == "ollama" or settings.embedding_provider == "ollama":
+        try:
+            import requests as _req
+            r = _req.get(f"{settings.ollama_base_url}/api/tags", timeout=3)
+            models = [m["name"] for m in r.json().get("models", [])]
+            log.info("Ollama connected", url=settings.ollama_base_url, models=models)
+        except Exception as e:
+            log.warning("Ollama not reachable", url=settings.ollama_base_url, error=str(e))
+
     if settings.ingest_on_startup:
         from scheduler import run_all_now
         asyncio.create_task(run_all_now())
@@ -439,6 +449,10 @@ async def get_config():
         "embedding_provider":   settings.embedding_provider,
         "embedding_model":      settings.embedding_model,
         "qdrant_collection":    settings.qdrant_collection,
+        "llm_provider":         settings.llm_provider,
+        "ollama_base_url":      settings.ollama_base_url,
+        "ollama_llm_model":     settings.ollama_llm_model,
+        "ollama_embedding_model": settings.ollama_embedding_model,
     }
 
 
@@ -462,6 +476,18 @@ async def update_config(body: ConfigUpdateRequest):
 
 
 # ── Filesystem cache ──────────────────────────────────────────────────────────
+
+@app.get("/ollama/status", tags=["Health"])
+def ollama_status():
+    """Check Ollama connectivity and list loaded models."""
+    try:
+        import requests as _req
+        r = _req.get(f"{settings.ollama_base_url}/api/tags", timeout=3)
+        models = [m["name"] for m in r.json().get("models", [])]
+        return {"reachable": True, "url": settings.ollama_base_url, "models": models}
+    except Exception as e:
+        return {"reachable": False, "url": settings.ollama_base_url, "error": str(e)}
+
 
 @app.delete("/connectors/filesystem/cache", tags=["Connectors"])
 def clear_filesystem_cache():

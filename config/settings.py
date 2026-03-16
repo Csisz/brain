@@ -45,6 +45,19 @@ class Settings(BaseSettings):
     discord_days_back: int = 180
     discord_allowed_user_id: Optional[str] = None
 
+    # ── Source priority boosts (additive score boost at query re-ranking) ────────
+    source_priority_sheets:     float = 0.3   # google_sheets — authoritative
+    source_priority_gmail:      float = 0.2   # gmail — communication context
+    source_priority_filesystem: float = 0.1   # filesystem — supporting docs
+    source_priority_discord:    float = 0.0   # discord — lowest
+
+    # ── LLM / Embedding provider ──────────────────────────────────────────────
+    llm_provider: str = "anthropic"        # "anthropic" | "ollama"
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_llm_model: str = "llama3.1:8b"
+    ollama_embedding_model: str = "nomic-embed-text"
+    ollama_top_k: int = 6
+
     # ── File System ───────────────────────────────────────────────────────────
     fs_watch_dirs: str = "./docs"
     fs_extensions: str = "pdf,docx,txt,md,xlsx,csv"

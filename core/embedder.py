@@ -41,6 +41,18 @@ class Embedder:
             self._model = voyageai.Client(api_key=settings.voyage_api_key)
             self._dim = 1024  # voyage-2 dimension
 
+        elif self.provider == "ollama":
+            # Probe the model to get embedding dimension
+            import requests as _req
+            r = _req.post(
+                f"{settings.ollama_base_url}/api/embeddings",
+                json={"model": settings.ollama_embedding_model, "prompt": "ping"},
+                timeout=30,
+            )
+            r.raise_for_status()
+            self._dim = len(r.json()["embedding"])
+            self._model = settings.ollama_embedding_model  # just the model name string
+
         else:
             raise ValueError(f"Unknown embedding provider: {self.provider}")
 
@@ -78,6 +90,19 @@ class Embedder:
         elif self.provider == "anthropic":
             resp = self._model.embed(texts, model=self.model_name or "voyage-2")
             return resp.embeddings
+
+        elif self.provider == "ollama":
+            import requests as _req
+            vectors = []
+            for text in texts:
+                r = _req.post(
+                    f"{settings.ollama_base_url}/api/embeddings",
+                    json={"model": self._model, "prompt": text},
+                    timeout=60,
+                )
+                r.raise_for_status()
+                vectors.append(r.json()["embedding"])
+            return vectors
 
     def embed_one(self, text: str) -> List[float]:
         return self.embed([text])[0]

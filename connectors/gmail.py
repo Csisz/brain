@@ -9,6 +9,7 @@ import base64
 import email
 import io
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header
 from typing import Optional
@@ -84,20 +85,98 @@ def _extract_body(payload: dict) -> str:
     return ""
 
 
-def _extract_attachment_text(data: bytes, mime_type: str) -> str:
-    """Extract text from PDF or DOCX attachments."""
+_INVOICE_ATT_PATTERNS = [
+    r"\d{6,}",                        # long numeric sequences
+    r"BK[-_]\d+",                     # BK-style invoice numbers
+    r"C490_",                         # SAP invoice prefix
+    r"CC\d{4}",                       # cost-centre codes
+    r"(?i)invoice",
+    r"(?i)szamla",                    # Hungarian: számla
+    r"(?i)factur",
+    r"(?i)receipt",
+]
+_INVOICE_ATT_RE = [re.compile(p) for p in _INVOICE_ATT_PATTERNS]
+
+_NEVER_INVOICE_ATT_KEYWORDS = [
+    "contract", "agreement", "specification", "plan", "report", "minutes",
+    "protocol", "documentation", "handbook", "guide", "readme",
+    "szerzodes", "megallapodas", "specifikacio", "jelentes",
+]
+
+
+def _looks_like_invoice_filename(filename: str) -> bool:
+    name = filename.lower()
+    if any(kw in name for kw in _NEVER_INVOICE_ATT_KEYWORDS):
+        return False
+    return any(r.search(filename) for r in _INVOICE_ATT_RE)
+
+
+def _extract_attachment_text(data: bytes, mime_type: str, filename: str) -> str:
+    """Extract text from email attachments — supports PDF, DOCX, XLSX, CSV, TXT, MSG."""
     try:
-        if "pdf" in mime_type:
+        ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+
+        # PDF
+        if "pdf" in mime_type or ext == "pdf":
             from pypdf import PdfReader
             reader = PdfReader(io.BytesIO(data))
             return "\n".join(page.extract_text() or "" for page in reader.pages)
-        elif "docx" in mime_type or "word" in mime_type:
+
+        # DOCX
+        elif "docx" in mime_type or "word" in mime_type or ext == "docx":
             from docx import Document
             doc = Document(io.BytesIO(data))
-            return "\n".join(p.text for p in doc.paragraphs if p.text)
+            paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
+            table_texts = []
+            for table in doc.tables:
+                for row in table.rows:
+                    table_texts.append(" | ".join(c.text.strip() for c in row.cells))
+            return "\n".join(paragraphs + table_texts)
+
+        # XLSX
+        elif "excel" in mime_type or "spreadsheet" in mime_type or ext == "xlsx":
+            import openpyxl
+            wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True)
+            rows = []
+            for sheet in wb.worksheets:
+                rows.append(f"Sheet: {sheet.title}")
+                for row in sheet.iter_rows(values_only=True):
+                    cells = [str(c) for c in row if c is not None]
+                    if cells:
+                        rows.append(" | ".join(cells))
+            return "\n".join(rows)
+
+        # CSV
+        elif "csv" in mime_type or ext == "csv":
+            import csv
+            text = data.decode("utf-8", errors="replace")
+            reader = csv.DictReader(io.StringIO(text))
+            return "\n".join(
+                " | ".join(f"{k}: {v}" for k, v in row.items() if v)
+                for row in reader
+            )
+
+        # TXT / plain text
+        elif "text/plain" in mime_type or ext in ("txt", "md", "log"):
+            return data.decode("utf-8", errors="replace")
+
+        # MSG (Outlook email as attachment)
+        elif ext == "msg":
+            try:
+                import extract_msg
+                msg_obj = extract_msg.Message(io.BytesIO(data))
+                return f"Subject: {msg_obj.subject}\nFrom: {msg_obj.sender}\n\n{msg_obj.body}"
+            except ImportError:
+                log.warning("extract_msg not installed, skipping .msg attachment")
+                return ""
+
+        else:
+            log.info("Unsupported attachment type", mime_type=mime_type, filename=filename)
+            return ""
+
     except Exception as e:
-        log.warning("Attachment extraction failed", error=str(e))
-    return ""
+        log.warning("Attachment extraction failed", filename=filename, error=str(e))
+        return ""
 
 
 class GmailConnector(BaseConnector):
@@ -210,15 +289,32 @@ class GmailConnector(BaseConnector):
                     att_texts = []
                     for part in msg["payload"].get("parts", []):
                         if part.get("filename") and part["body"].get("attachmentId"):
+                            filename = part["filename"]
+
+                            # Skip invoice attachments
+                            if _looks_like_invoice_filename(filename):
+                                log.info("Skipping invoice attachment",
+                                         filename=filename, thread=thread_id)
+                                continue
+
                             att = messages_api.attachments().get(
                                 userId="me",
                                 messageId=msg["id"],
                                 id=part["body"]["attachmentId"],
                             ).execute()
                             att_data = base64.urlsafe_b64decode(att["data"])
-                            att_text = _extract_attachment_text(att_data, part.get("mimeType", ""))
+                            att_text = _extract_attachment_text(
+                                att_data, part.get("mimeType", ""), filename
+                            )
                             if att_text:
-                                att_texts.append(f"[Attachment: {part['filename']}]\n{att_text}")
+                                log.info("Attachment extracted",
+                                         filename=filename,
+                                         chars=len(att_text),
+                                         thread=thread_id)
+                                att_texts.append(f"[Attachment: {filename}]\n{att_text}")
+                            else:
+                                log.info("Attachment skipped - no text",
+                                         filename=filename, thread=thread_id)
 
                     msg_text = f"From: {frm}\nTo: {to_str}\nCc: {cc_str}\nDate: {date_str}\nSubject: {subj}\n\n{body}"
                     if att_texts:
